@@ -1,0 +1,138 @@
+name: Compilar mod
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Buscar el proyecto (carpeta, .zip, .rar o .7z)
+        id: proyecto
+        shell: bash
+        run: |
+          set -euo pipefail
+          # el gradlew más cercano a la raíz es el del proyecto
+          encontrar() {
+            find "$1" -type f -name gradlew -not -path '*/.git/*' -not -path '*/build/*' -not -path '*/.gradle/*' \
+              | awk '{ print length($0) "\t" $0 }' | sort -n | awk -F'\t' 'NR == 1 { print $2 }'
+          }
+          # unzip y 7z devuelven 1 cuando solo hay advertencias (pasa con zips hechos en Windows)
+          extraer() {
+            mkdir -p "$2"
+            case "${1,,}" in
+              *.zip) unzip -q -o "$1" -d "$2" || [ $? -eq 1 ] || 7z x -y -o"$2" "$1" > /dev/null ;;
+              *) 7z x -y -o"$2" "$1" > /dev/null || [ $? -eq 1 ] \
+                   || { sudo apt-get update -qq && sudo apt-get install -y -qq unar && unar -f -o "$2" "$1"; } ;;
+            esac
+          }
+          destino="$RUNNER_TEMP/proyecto"
+          gw="$(encontrar .)"
+          if [ -z "$gw" ]; then
+            mapfile -t archivos < <(find . -type f \( -iname '*.zip' -o -iname '*.rar' -o -iname '*.7z' \) -not -path './.git/*' | sort)
+            if [ "${#archivos[@]}" -eq 0 ]; then
+              echo "::warning::Todavía no hay nada para compilar: subí el .zip/.rar del mod (o la carpeta descomprimida) y se compila solo."
+              echo "encontrado=no" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            archivo="${archivos[0]}"
+            if [ "${#archivos[@]}" -gt 1 ]; then
+              echo "::warning::Hay ${#archivos[@]} archivos comprimidos en el repositorio; uso $archivo. Dejá uno solo."
+            fi
+            echo "Descomprimiendo $archivo ..."
+            extraer "$archivo" "$destino"
+            gw="$(encontrar "$destino")"
+            # por si es un .rar con el .zip adentro (o al revés)
+            for nivel in 1 2; do
+              [ -n "$gw" ] && break
+              mapfile -t internos < <(find "$destino" -type f \( -iname '*.zip' -o -iname '*.rar' -o -iname '*.7z' \) | sort)
+              [ "${#internos[@]}" -eq 0 ] && break
+              for interno in "${internos[@]}"; do
+                echo "Descomprimiendo también $(basename "$interno") ..."
+                extraer "$interno" "$destino/interno$nivel"
+                rm -f "$interno"
+              done
+              gw="$(encontrar "$destino")"
+            done
+          fi
+          if [ -z "$gw" ]; then
+            {
+              echo "## ❌ No encontré el proyecto del mod"
+              echo "En lo que subiste no está el archivo \`gradlew\`. Esto es lo que había:"
+              echo '```'
+              if [ -d "$destino" ]; then (cd "$destino" && find . -maxdepth 3 | head -n 40); else find . -maxdepth 2 -not -path './.git*' | head -n 40; fi
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::En lo que subiste no está el proyecto del mod (falta el archivo 'gradlew')."
+            exit 1
+          fi
+          dir="$(cd "$(dirname "$gw")" && pwd)"
+          echo "Proyecto encontrado en: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "encontrado=si" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar Java 21
+        if: steps.proyecto.outputs.encontrado == 'si'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Preparar Gradle
+        if: steps.proyecto.outputs.encontrado == 'si'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Compilar el mod
+        if: steps.proyecto.outputs.encontrado == 'si'
+        working-directory: ${{ steps.proyecto.outputs.dir }}
+        shell: bash
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+          log="$RUNNER_TEMP/gradle.log"
+          set +e
+          ./gradlew build --no-daemon --stacktrace 2>&1 | tee "$log"
+          estado=${PIPESTATUS[0]}
+          set -e
+          if [ "$estado" -ne 0 ]; then
+            # resumen arriba de todo en la página de la ejecución, fácil de copiar
+            {
+              echo "## ❌ No compiló"
+              echo "Copiá esto (o sacale una captura) y pasáselo a Claude:"
+              echo '```'
+              if grep -q ': error: ' "$log"; then
+                grep -A 3 ': error: ' "$log" | sed "s#$PWD/##" | head -n 150
+              else
+                grep -A 25 'What went wrong' "$log" | head -n 60
+              fi
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep ': error: ' "$log" | sed "s#$PWD/##" | head -n 20 | while IFS= read -r linea; do
+              echo "::error title=Error de compilación::${linea//%/%25}"
+            done
+          fi
+          exit "$estado"
+
+      - name: Guardar el registro de errores
+        if: failure() && steps.proyecto.outputs.encontrado == 'si'
+        uses: actions/upload-artifact@v4
+        with:
+          name: registro-de-errores
+          path: ${{ runner.temp }}/gradle.log
+          if-no-files-found: ignore
+
+      - name: Subir el .jar
+        if: steps.proyecto.outputs.encontrado == 'si'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mechas-mod
+          path: ${{ steps.proyecto.outputs.dir }}/build/libs/*.jar
+          if-no-files-found: error
